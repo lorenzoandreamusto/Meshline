@@ -1,0 +1,6 @@
+{
+  "name": "Meshline",
+  "description": "Serverless peer-to-peer video calls powered by Cloudflare Durable Objects signaling, Go WebAssembly, and an adaptive Hybrid Mesh topology.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
