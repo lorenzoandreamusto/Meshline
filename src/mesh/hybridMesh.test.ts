@@ -90,3 +90,58 @@ test('topology computation is deterministic regardless of input array permutatio
   assert.deepEqual(planA.superNodeIds, planB.superNodeIds);
   assert.deepEqual(planA.edges, planB.edges);
 });
+
+test('scorePeer never returns NaN when packetLoss or metrics are missing/NaN', () => {
+  const score = scorePeer({
+    peerId: 'p_missing',
+    name: 'Missing',
+    uplinkKbps: 5000,
+    rttMs: 25,
+    packetLoss: undefined as unknown as number,
+    joinedAt: 1000,
+    isHost: false,
+    screenSharing: false,
+  });
+  assert.ok(Number.isFinite(score) && score > 0, `expected finite positive score, got ${score}`);
+});
+
+test('tie-breaking uses ASCII byte order matching Go rather than localeCompare', () => {
+  const base = {
+    name: 'Same',
+    uplinkKbps: 5000,
+    rttMs: 25,
+    packetLoss: 0,
+    joinedAt: 1000,
+    isHost: false,
+    screenSharing: false,
+  };
+  const peers = [
+    { ...base, peerId: 'p_a' },
+    { ...base, peerId: 'p_B' },
+    { ...base, peerId: 'p_c' },
+    { ...base, peerId: 'p_d' },
+    { ...base, peerId: 'p_e' },
+    { ...base, peerId: 'p_f' },
+    { ...base, peerId: 'p_g' },
+  ];
+  const plan = computeHybridMeshPlan(peers);
+  // In ASCII, 'B' (66) < 'a' (97), so 'p_B' must be elected ahead of 'p_a'
+  assert.equal(plan.superNodeIds[0], 'p_B');
+});
+
+test('previousSuperNodeIds hysteresis prevents flapping on minor RTT jitter', () => {
+  const peers = generateSimulatedPeers(10, 'balanced');
+  const initialPlan = computeHybridMeshPlan(peers);
+  const firstSuper = initialPlan.superNodeIds[0];
+
+  // Slightly degrade firstSuper by 10ms RTT (less than 5pt hysteresis bonus)
+  const jittered = peers.map((p) =>
+    p.peerId === firstSuper ? { ...p, rttMs: p.rttMs + 10 } : p
+  );
+  const stabilized = computeHybridMeshPlan(jittered, new Set(initialPlan.superNodeIds));
+  assert.ok(
+    stabilized.superNodeIds.includes(firstSuper),
+    'hysteresis should keep previous super-node elected under minor jitter'
+  );
+});
+

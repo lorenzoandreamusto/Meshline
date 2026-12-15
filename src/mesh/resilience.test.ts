@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getBitrateProfileForLayer } from './bitrateControl';
-import { TokenBucketLimiter, computeReconnectDelayMs } from './reconnectingSocket';
+import {
+  TERMINAL_CLOSE_CODES,
+  TokenBucketLimiter,
+  computeReconnectDelayMs,
+} from './reconnectingSocket';
 
 test('computeReconnectDelayMs grows exponentially and caps at maxMs', () => {
   assert.equal(computeReconnectDelayMs(0, 500, 15000), 500);
@@ -9,6 +13,15 @@ test('computeReconnectDelayMs grows exponentially and caps at maxMs', () => {
   assert.equal(computeReconnectDelayMs(2, 500, 15000), 2000);
   assert.equal(computeReconnectDelayMs(5, 500, 15000), 15000);
   assert.equal(computeReconnectDelayMs(9, 500, 15000), 15000);
+});
+
+test('TERMINAL_CLOSE_CODES covers all permanent rejections and excludes transient closes', () => {
+  for (const code of [4001, 4003, 4004, 4008, 4009]) {
+    assert.equal(TERMINAL_CLOSE_CODES.has(code), true);
+  }
+  for (const code of [1000, 1006, 1011]) {
+    assert.equal(TERMINAL_CLOSE_CODES.has(code), false);
+  }
 });
 
 test('TokenBucketLimiter allows bursts up to capacity and refills over time', () => {

@@ -46,6 +46,19 @@ func computeTopology(_ js.Value, args []js.Value) any {
 	return string(b)
 }
 
+func computeRelayForwardingTable(_ js.Value, args []js.Value) any {
+	if len(args) < 2 {
+		return jsonError("plan JSON and selfPeerId are required")
+	}
+	var plan topology.MeshPlan
+	if err := json.Unmarshal([]byte(args[0].String()), &plan); err != nil {
+		return jsonError(err.Error())
+	}
+	table := topology.ComputeRelayForwardingTable(plan, args[1].String())
+	b, _ := json.Marshal(table)
+	return string(b)
+}
+
 func validateDataFrame(_ js.Value, args []js.Value) any {
 	if len(args) < 1 {
 		return jsonError("raw frame JSON is required")
@@ -62,7 +75,15 @@ func deriveEpochKey(_ js.Value, args []js.Value) any {
 	if len(args) < 3 {
 		return jsonError("fragmentSecret, roomId, and epoch are required")
 	}
-	derived, err := crypto.DeriveEpochKey(args[0].String(), args[1].String(), uint32(args[2].Int()))
+	epoch := args[2].Int()
+	if epoch < 0 {
+		return jsonError("epoch must be non-negative")
+	}
+	senderID := "room"
+	if len(args) >= 4 && args[3].Type() == js.TypeString {
+		senderID = args[3].String()
+	}
+	derived, err := crypto.DeriveEpochKey(args[0].String(), args[1].String(), uint32(epoch), senderID)
 	if err != nil {
 		return jsonError(err.Error())
 	}
@@ -74,6 +95,7 @@ func main() {
 	api := js.Global().Get("Object").New()
 	api.Set("initEngine", js.FuncOf(initEngine))
 	api.Set("computeTopology", js.FuncOf(computeTopology))
+	api.Set("computeRelayForwardingTable", js.FuncOf(computeRelayForwardingTable))
 	api.Set("validateDataFrame", js.FuncOf(validateDataFrame))
 	api.Set("deriveEpochKey", js.FuncOf(deriveEpochKey))
 	js.Global().Set("__meshlineWasm", api)

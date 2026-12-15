@@ -16,18 +16,21 @@ const DISPLAY_NAME_STORAGE_KEY = 'meshline.displayName';
 
 interface RouteState {
   pathname: string;
+  search: string;
   hash: string;
 }
 
 function readLocation(): RouteState {
   return {
     pathname: window.location.pathname || '/',
+    search: window.location.search || '',
     hash: window.location.hash || '',
   };
 }
 
 export default function App() {
   const [route, setRoute] = useState<RouteState>(() => readLocation());
+  const [autoStartedRoomId, setAutoStartedRoomId] = useState<string | null>(null);
   const [displayName, setDisplayName] = useState<string>(() => {
     try {
       return localStorage.getItem(DISPLAY_NAME_STORAGE_KEY) || '';
@@ -46,11 +49,13 @@ export default function App() {
   }, []);
 
   const navigate = useCallback((targetPath: string) => {
-    const [rawPath, hashPart] = targetPath.split('#');
+    const [pathAndQuery, hashPart] = targetPath.split('#');
+    const [rawPath, queryPart] = (pathAndQuery || '/').split('?');
     const pathname = rawPath || '/';
+    const search = queryPart ? `?${queryPart}` : '';
     const hash = hashPart ? `#${hashPart}` : '';
-    window.history.pushState({}, '', `${pathname}${hash}`);
-    setRoute({ pathname, hash });
+    window.history.pushState({}, '', `${pathname}${search}${hash}`);
+    setRoute({ pathname, search, hash });
 
     if (hashPart && !pathname.startsWith('/r/')) {
       setTimeout(() => {
@@ -64,14 +69,23 @@ export default function App() {
     }
   }, []);
 
+  const createRoom = useCallback(
+    (autoStart: boolean) => {
+      const roomId = generateRoomId();
+      const fragmentKey = generateFragmentKey();
+      setAutoStartedRoomId(autoStart ? roomId : null);
+      navigate(buildRoomPath(roomId, fragmentKey));
+    },
+    [navigate]
+  );
+
   const handleCreateRoom = useCallback(() => {
-    const roomId = generateRoomId();
-    const fragmentKey = generateFragmentKey();
-    navigate(buildRoomPath(roomId, fragmentKey));
-  }, [navigate]);
+    createRoom(false);
+  }, [createRoom]);
 
   const handleJoinRoom = useCallback(
     (roomId: string, fragmentKey: string | null) => {
+      setAutoStartedRoomId(null);
       navigate(buildRoomPath(roomId, fragmentKey));
     },
     [navigate]
@@ -89,28 +103,34 @@ export default function App() {
     };
   }, []);
 
-  // Support ?autostart=1 to jump directly into an instant room
+  // Support ?autostart=1 to jump directly into an instant room without showing the lobby
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
+    const params = new URLSearchParams(route.search);
     if (params.get('autostart') === '1' && route.pathname === '/') {
-      handleCreateRoom();
+      createRoom(true);
     }
-  }, [handleCreateRoom, route.pathname]);
+  }, [createRoom, route.pathname, route.search]);
 
   // Active call room route: /r/:roomId#k=...
   const roomMatch = route.pathname.match(/^\/r\/([a-zA-Z0-9-]{4,32})\/?$/);
   if (roomMatch && isValidRoomId(roomMatch[1])) {
     const roomId = roomMatch[1].toLowerCase();
     const fragmentKey = extractKeyFromHash(route.hash);
-    const skipLobby = new URLSearchParams(window.location.search).get('autostart') === '1';
+    const skipLobby =
+      autoStartedRoomId === roomId ||
+      new URLSearchParams(route.search).get('autostart') === '1';
     return (
       <CallRoom
+        key={roomId}
         roomId={roomId}
         fragmentKey={fragmentKey}
         displayName={displayName}
         onDisplayNameChange={handleDisplayNameChange}
         skipLobby={skipLobby}
-        onLeave={() => navigate('/')}
+        onLeave={() => {
+          setAutoStartedRoomId(null);
+          navigate('/');
+        }}
       />
     );
   }

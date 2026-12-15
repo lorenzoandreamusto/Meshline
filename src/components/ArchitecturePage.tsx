@@ -451,8 +451,9 @@ export const ArchitecturePage: React.FC<ArchitecturePageProps> = ({ onStartInsta
                     RTCRtpScriptTransform Worker
                   </td>
                   <td className="px-5 py-3.5 text-xs leading-relaxed text-slate-600">
-                    Encrypts audio/video payloads using epoch keys derived from the URL fragment
-                    (#k=...) with header AAD protection so Super-Nodes relay ciphertext blindly.
+                    Encrypts audio/video payloads with per-sender HKDF epoch keys derived from the
+                    URL fragment (#k=...) and header AAD protection so signaling servers never see
+                    media keys and every hop verifies frame authenticity.
                   </td>
                 </tr>
                 <tr>

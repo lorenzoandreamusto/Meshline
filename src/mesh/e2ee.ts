@@ -1,9 +1,9 @@
 /**
  * Zero-Knowledge Per-Frame End-to-End Encryption (AES-GCM-256 + HKDF-SHA256)
  *
- * Keys are derived purely from the URL fragment secret (#k=...), roomId, and
- * rotating epoch counter. Even elected Super-Nodes relaying tracks in Hybrid
- * Mesh mode cannot decrypt audio or video payloads.
+ * Per-sender keys are derived from the URL fragment secret (#k=...), roomId,
+ * rotating epoch counter, and sender peerId. The fragment secret never leaves
+ * participants' browsers or crosses Cloudflare signaling infrastructure.
  */
 
 const FRAME_MAGIC_BYTE = 0xa7;
@@ -21,10 +21,16 @@ function fromBase64Url(input: string): Uint8Array {
   return bytes;
 }
 
+/**
+ * Derives a distinct 256-bit AES-GCM CryptoKey per (room, epoch, senderId) via
+ * HKDF-SHA256. Including `senderId` guarantees that no two peers ever encrypt
+ * under the same AES-GCM key, preventing cross-peer nonce reuse.
+ */
 export async function deriveEpochCryptoKey(
   fragmentSecret: string,
   roomId: string,
-  epoch: number
+  epoch: number,
+  senderId = 'room'
 ): Promise<CryptoKey> {
   const subtle = globalThis.crypto.subtle;
   const rawSecret = fromBase64Url(fragmentSecret);
@@ -42,7 +48,7 @@ export async function deriveEpochCryptoKey(
 
   const encoder = new TextEncoder();
   const salt = encoder.encode(`meshline:room:${roomId.toLowerCase()}`);
-  const info = encoder.encode(`meshline:e2ee:aes-gcm:epoch:${epoch}`);
+  const info = encoder.encode(`meshline:e2ee:aes-gcm:epoch:${epoch}:peer:${senderId}`);
 
   return subtle.deriveKey(
     {
@@ -60,24 +66,30 @@ export async function deriveEpochCryptoKey(
 
 /**
  * Encrypts a media frame while keeping `unencryptedBytes` leading codec header
- * bytes intact (required for WebRTC VP8/H.264/Opus packetizers & Super-Node relays)
- * and authenticating those header bytes as AES-GCM Additional Authenticated Data.
+ * bytes intact (required for WebRTC packetizers) and authenticating those
+ * header bytes as AES-GCM Additional Authenticated Data.
  */
 export async function encryptMediaFrame(
   frameData: Uint8Array,
   key: CryptoKey,
   epoch: number,
   unencryptedBytes: number,
-  frameCounter: number
+  frameCounter: number,
+  instanceSalt?: number
 ): Promise<Uint8Array> {
   const headerLen = Math.max(0, Math.min(unencryptedBytes, frameData.byteLength, 255));
   const clearHeader = frameData.subarray(0, headerLen);
   const plaintext = frameData.subarray(headerLen);
 
-  // Deterministic non-repeating 12-byte IV: 4-byte random salt + 8-byte counter/epoch
+  // 12-byte non-repeating IV: 4-byte instance salt + 4-byte epoch + 4-byte monotonic counter.
+  // Combined with per-sender HKDF keys, this prevents both intra-sender and cross-peer IV reuse.
   const iv = new Uint8Array(IV_LENGTH);
-  globalThis.crypto.getRandomValues(iv.subarray(0, 4));
   const view = new DataView(iv.buffer);
+  if (typeof instanceSalt === 'number') {
+    view.setUint32(0, instanceSalt >>> 0, false);
+  } else {
+    globalThis.crypto.getRandomValues(iv.subarray(0, 4));
+  }
   view.setUint32(4, epoch >>> 0, false);
   view.setUint32(8, frameCounter >>> 0, false);
 
@@ -98,7 +110,6 @@ export async function encryptMediaFrame(
   const ciphertext = new Uint8Array(ciphertextBuf);
 
   // Wire layout: [clearHeader | ciphertext+tag | iv(12) | meta(3)]
-  // Keeping clearHeader at byte 0 allows WebRTC RTP packetizers to parse codec framing untouched.
   const out = new Uint8Array(headerLen + ciphertext.byteLength + IV_LENGTH + META_HEADER_LENGTH);
   out.set(clearHeader, 0);
   out.set(ciphertext, headerLen);
@@ -108,12 +119,12 @@ export async function encryptMediaFrame(
 }
 
 /**
- * Decrypts a media frame produced by `encryptMediaFrame`. Verifies both the
- * ciphertext authentication tag and the unencrypted codec header bytes (AAD).
+ * Decrypts a media frame produced by `encryptMediaFrame`. Supports both sync
+ * and async `keyLookup` so receivers can lazily derive keys across epoch transitions.
  */
 export async function decryptMediaFrame(
   encryptedData: Uint8Array,
-  keyLookup: (epochByte: number) => CryptoKey | undefined
+  keyLookup: (epochByte: number) => CryptoKey | undefined | Promise<CryptoKey | undefined>
 ): Promise<Uint8Array | null> {
   if (encryptedData.byteLength < IV_LENGTH + META_HEADER_LENGTH + 16) {
     return null;
@@ -130,7 +141,7 @@ export async function decryptMediaFrame(
     return null;
   }
 
-  const key = keyLookup(epochByte);
+  const key = await keyLookup(epochByte);
   if (!key) {
     return null;
   }
@@ -164,7 +175,25 @@ export async function decryptMediaFrame(
   }
 }
 
-export function getUnencryptedHeaderLength(kind: 'audio' | 'video', isKeyFrame: boolean): number {
+export function getUnencryptedHeaderLength(
+  kind: 'audio' | 'video',
+  isKeyFrame: boolean,
+  frameBytes?: Uint8Array
+): number {
   if (kind === 'audio') return 1; // Opus TOC byte
-  return isKeyFrame ? 10 : 3; // VP8/VP9/AV1 safe header prefix
+  // Detect H.264 Annex-B start codes (00 00 00 01 + 1-byte NAL header, or 00 00 01 + 1-byte NAL)
+  if (frameBytes && frameBytes.byteLength >= 5) {
+    if (
+      frameBytes[0] === 0 &&
+      frameBytes[1] === 0 &&
+      frameBytes[2] === 0 &&
+      frameBytes[3] === 1
+    ) {
+      return 5;
+    }
+    if (frameBytes[0] === 0 && frameBytes[1] === 0 && frameBytes[2] === 1) {
+      return 4;
+    }
+  }
+  return isKeyFrame ? 10 : 3; // VP8 uncompressed data chunk prefix
 }

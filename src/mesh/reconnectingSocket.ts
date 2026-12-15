@@ -3,6 +3,8 @@
  * and a pure sliding-window rate limiter used for signaling hardening.
  */
 
+export const TERMINAL_CLOSE_CODES = new Set([4001, 4003, 4004, 4008, 4009]);
+
 export function computeReconnectDelayMs(attempt: number, baseMs = 500, maxMs = 15000): number {
   const safeAttempt = Math.max(0, Math.min(attempt, 10));
   const raw = Math.min(maxMs, baseMs * Math.pow(2, safeAttempt));
@@ -40,12 +42,14 @@ export interface ReconnectingSocketCallbacks {
   onOpen: (isReconnect: boolean) => void;
   onMessage: (raw: string) => void;
   onStatusChange: (status: 'connecting' | 'connected' | 'reconnecting' | 'closed') => void;
+  onTerminalClose?: (code: number, reason: string) => void;
 }
 
 export class ReconnectingSignalingSocket {
-  private readonly url: string;
+  private readonly baseUrl: string;
   private readonly callbacks: ReconnectingSocketCallbacks;
   private ws: WebSocket | null = null;
+  private sessionToken: string | null = null;
   private attempt = 0;
   private hasConnectedOnce = false;
   private closedByUser = false;
@@ -53,8 +57,12 @@ export class ReconnectingSignalingSocket {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(url: string, callbacks: ReconnectingSocketCallbacks) {
-    this.url = url;
+    this.baseUrl = url;
     this.callbacks = callbacks;
+  }
+
+  setSessionToken(token: string | null): void {
+    this.sessionToken = token;
   }
 
   connect(): void {
@@ -85,11 +93,17 @@ export class ReconnectingSignalingSocket {
     this.callbacks.onStatusChange('closed');
   }
 
+  private buildConnectUrl(): string {
+    if (!this.sessionToken) return this.baseUrl;
+    const sep = this.baseUrl.includes('?') ? '&' : '?';
+    return `${this.baseUrl}${sep}sessionToken=${encodeURIComponent(this.sessionToken)}`;
+  }
+
   private openSocket(): void {
     if (this.closedByUser) return;
     this.callbacks.onStatusChange(this.hasConnectedOnce ? 'reconnecting' : 'connecting');
 
-    const ws = new WebSocket(this.url);
+    const ws = new WebSocket(this.buildConnectUrl());
     this.ws = ws;
 
     ws.onopen = () => {
@@ -116,9 +130,13 @@ export class ReconnectingSignalingSocket {
         clearInterval(this.heartbeatTimer);
         this.heartbeatTimer = null;
       }
-      // Do not loop reconnect if explicitly rejected (403 locked / 4001 replaced / 4003 denied)
-      if (this.closedByUser || event.code === 4001 || event.code === 4003) {
+
+      // Stop reconnecting on explicit terminal rejections (replaced, denied, locked, full, conflict)
+      if (this.closedByUser || TERMINAL_CLOSE_CODES.has(event.code)) {
         this.callbacks.onStatusChange('closed');
+        if (!this.closedByUser && TERMINAL_CLOSE_CODES.has(event.code)) {
+          this.callbacks.onTerminalClose?.(event.code, event.reason || '');
+        }
         return;
       }
 

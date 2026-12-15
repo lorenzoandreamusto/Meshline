@@ -1,7 +1,8 @@
 /**
  * Web Audio API Voice Activity Detector (VAD)
  * Samples RMS audio energy across local & remote MediaStreams at 10 Hz
- * without waking React on every animation frame.
+ * without waking React on every animation frame. Automatically resumes
+ * suspended AudioContexts on the first user interaction.
  */
 
 export interface VadCallbacks {
@@ -26,6 +27,7 @@ export class VoiceActivityMonitor {
   private currentSpeaker: string | null = null;
   private lastSpokeAt = 0;
   private localPeerId: string | null = null;
+  private unlockHandler: (() => void) | null = null;
 
   constructor(callbacks: VadCallbacks) {
     this.callbacks = callbacks;
@@ -41,7 +43,11 @@ export class VoiceActivityMonitor {
     try {
       if (!this.ctx) {
         this.ctx = new AudioContext();
+        this.ensureAudioContextResumed();
+      } else if (this.ctx.state === 'suspended') {
+        void this.ctx.resume().catch(() => {});
       }
+
       const source = this.ctx.createMediaStreamSource(stream);
       const analyser = this.ctx.createAnalyser();
       analyser.fftSize = 256;
@@ -73,6 +79,7 @@ export class VoiceActivityMonitor {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    this.removeUnlockListeners();
     for (const peerId of Array.from(this.sources.keys())) {
       this.detachPeer(peerId);
     }
@@ -82,9 +89,38 @@ export class VoiceActivityMonitor {
     }
   }
 
+  private ensureAudioContextResumed(): void {
+    if (!this.ctx) return;
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+    if (typeof window === 'undefined' || this.unlockHandler) return;
+
+    this.unlockHandler = () => {
+      if (this.ctx && this.ctx.state === 'suspended') {
+        void this.ctx.resume().catch(() => {});
+      }
+      if (!this.ctx || this.ctx.state === 'running') {
+        this.removeUnlockListeners();
+      }
+    };
+    window.addEventListener('pointerdown', this.unlockHandler, { passive: true });
+    window.addEventListener('keydown', this.unlockHandler, { passive: true });
+  }
+
+  private removeUnlockListeners(): void {
+    if (typeof window !== 'undefined' && this.unlockHandler) {
+      window.removeEventListener('pointerdown', this.unlockHandler);
+      window.removeEventListener('keydown', this.unlockHandler);
+    }
+    this.unlockHandler = null;
+  }
+
   private ensurePolling(): void {
     if (this.pollTimer) return;
     this.pollTimer = setInterval(() => {
+      if (this.ctx && this.ctx.state === 'suspended') return;
+
       let loudestPeer: string | null = null;
       let loudestRms = SPEAKING_THRESHOLD;
 

@@ -11,6 +11,7 @@ export type DataFrameType =
   | 'topology-sync'
   | 'stream-manifest'
   | 'whiteboard-stroke'
+  | 'whiteboard-stroke-batch'
   | 'whiteboard-clear'
   | 'e2ee-epoch';
 
@@ -32,9 +33,12 @@ const ALLOWED_FRAME_TYPES = new Set<string>([
   'topology-sync',
   'stream-manifest',
   'whiteboard-stroke',
+  'whiteboard-stroke-batch',
   'whiteboard-clear',
   'e2ee-epoch',
 ]);
+
+const textEncoder = new TextEncoder();
 
 export function sanitizeFileName(raw: string): string {
   const base = raw.split(/[/\\]/).pop() ?? 'shared-file';
@@ -49,14 +53,14 @@ export function encodeDataFrame<T extends Record<string, unknown>>(
     throw new Error(`Unsupported DataChannel frame type: ${frame.type}`);
   }
   const encoded = JSON.stringify(frame);
-  if (encoded.length > MAX_DATACHANNEL_BYTES) {
+  if (textEncoder.encode(encoded).byteLength > MAX_DATACHANNEL_BYTES) {
     throw new Error('Encoded DataChannel frame exceeds 64KB bound');
   }
   return encoded;
 }
 
 export function decodeDataFrame(raw: string): DataChannelFrame | null {
-  if (!raw || raw.length > MAX_DATACHANNEL_BYTES) return null;
+  if (!raw || textEncoder.encode(raw).byteLength > MAX_DATACHANNEL_BYTES) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<DataChannelFrame>;
     if (!parsed || typeof parsed !== 'object') return null;
@@ -94,24 +98,28 @@ export function splitBase64Chunks(bytes: Uint8Array, chunkSize = FILE_CHUNK_RAW_
   return chunks.length > 0 ? chunks : [''];
 }
 
-export function reassembleBase64Chunks(chunks: string[]): Uint8Array {
-  const decodedParts = chunks.map((b64) => {
-    const bin = atob(b64);
-    const arr = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) {
-      arr[i] = bin.charCodeAt(i);
-    }
-    return arr;
-  });
+export function reassembleBase64Chunks(chunks: string[]): Uint8Array | null {
+  try {
+    const decodedParts = chunks.map((b64) => {
+      const bin = atob(b64);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        arr[i] = bin.charCodeAt(i);
+      }
+      return arr;
+    });
 
-  const totalLength = decodedParts.reduce((acc, part) => acc + part.length, 0);
-  const output = new Uint8Array(totalLength);
-  let cursor = 0;
-  for (const part of decodedParts) {
-    output.set(part, cursor);
-    cursor += part.length;
+    const totalLength = decodedParts.reduce((acc, part) => acc + part.length, 0);
+    const output = new Uint8Array(totalLength);
+    let cursor = 0;
+    for (const part of decodedParts) {
+      output.set(part, cursor);
+      cursor += part.length;
+    }
+    return output;
+  } catch {
+    return null;
   }
-  return output;
 }
 
 export function formatBytes(bytes: number): string {

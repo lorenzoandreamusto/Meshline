@@ -6,6 +6,7 @@ import type { MeshPlan, PeerMetrics } from './types';
 interface GoWasmGlobal {
   initEngine: (roomId: string, selfPeerId: string) => string;
   computeTopology: (peersJson: string) => string;
+  computeRelayForwardingTable?: (planJson: string, selfPeerId: string) => string;
 }
 
 type WorkerGlobal = typeof self & {
@@ -19,6 +20,7 @@ type WorkerGlobal = typeof self & {
 const scope = self as WorkerGlobal;
 let runtimeKind: 'go-wasm-worker' | 'ts-worker' = 'ts-worker';
 let selfPeerId = '';
+let lastSuperNodeIds: ReadonlySet<string> | undefined;
 
 async function tryLoadGoWasm(roomId: string, peerId: string): Promise<void> {
   try {
@@ -29,7 +31,6 @@ async function tryLoadGoWasm(roomId: string, peerId: string): Promise<void> {
     const execScript = await fetch('/wasm_exec.js');
     if (!execScript.ok) return;
     const code = await execScript.text();
-    // Load Go's wasm_exec runtime inside the isolated Worker scope
     const loader = new Function(code);
     loader();
 
@@ -59,6 +60,7 @@ scope.onmessage = async (event: MessageEvent) => {
 
   if (type === 'init') {
     selfPeerId = payload.selfPeerId ?? '';
+    lastSuperNodeIds = undefined;
     await tryLoadGoWasm(payload.roomId ?? '', selfPeerId);
     scope.postMessage({ id, ok: true, runtimeKind });
     return;
@@ -66,24 +68,44 @@ scope.onmessage = async (event: MessageEvent) => {
 
   if (type === 'compute') {
     const peers = payload.peers ?? [];
+    const targetSelfId = payload.selfPeerId ?? selfPeerId;
     let plan: MeshPlan;
 
     if (runtimeKind === 'go-wasm-worker' && scope.__meshlineWasm) {
       try {
         const raw = scope.__meshlineWasm.computeTopology(JSON.stringify(peers));
         const parsed = JSON.parse(raw) as MeshPlan & { error?: string };
-        plan = parsed.error ? computeHybridMeshPlan(peers) : parsed;
+        plan = parsed.error ? computeHybridMeshPlan(peers, lastSuperNodeIds) : parsed;
       } catch {
-        plan = computeHybridMeshPlan(peers);
+        plan = computeHybridMeshPlan(peers, lastSuperNodeIds);
       }
     } else {
-      plan = computeHybridMeshPlan(peers);
+      plan = computeHybridMeshPlan(peers, lastSuperNodeIds);
     }
 
-    const relayTable: RelayForwardingTable = computeRelayForwardingTable(
-      plan,
-      payload.selfPeerId ?? selfPeerId
-    );
+    lastSuperNodeIds = plan.superNodeIds.length > 0 ? new Set(plan.superNodeIds) : undefined;
+
+    let relayTable: RelayForwardingTable;
+    if (
+      runtimeKind === 'go-wasm-worker' &&
+      scope.__meshlineWasm?.computeRelayForwardingTable
+    ) {
+      try {
+        const rawTable = scope.__meshlineWasm.computeRelayForwardingTable(
+          JSON.stringify(plan),
+          targetSelfId
+        );
+        const parsedTable = JSON.parse(rawTable) as RelayForwardingTable & { error?: string };
+        relayTable = parsedTable.error
+          ? computeRelayForwardingTable(plan, targetSelfId)
+          : parsedTable;
+      } catch {
+        relayTable = computeRelayForwardingTable(plan, targetSelfId);
+      }
+    } else {
+      relayTable = computeRelayForwardingTable(plan, targetSelfId);
+    }
+
     scope.postMessage({ id, ok: true, plan, relayTable, runtimeKind });
   }
 };

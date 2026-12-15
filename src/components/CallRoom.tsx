@@ -78,35 +78,82 @@ interface FloatingReaction {
 const REACTION_OPTIONS = ['Agree', 'Clap', 'Thanks', 'Question'];
 const TILES_PER_PAGE = 9;
 
+type AdmissionState =
+  | 'admitted'
+  | 'waiting'
+  | 'denied'
+  | 'locked'
+  | 'full'
+  | 'conflict'
+  | 'replaced';
+
+function isValidWhiteboardStroke(raw: unknown): raw is WhiteboardStroke {
+  if (!raw || typeof raw !== 'object') return false;
+  const s = raw as Record<string, unknown>;
+  const inUnit = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
+  return (
+    inUnit(s.x0) &&
+    inUnit(s.y0) &&
+    inUnit(s.x1) &&
+    inUnit(s.y1) &&
+    typeof s.color === 'string' &&
+    s.color.length > 0 &&
+    s.color.length <= 32 &&
+    typeof s.width === 'number' &&
+    Number.isFinite(s.width) &&
+    s.width > 0 &&
+    s.width <= 32
+  );
+}
+
 const VideoSurface: React.FC<{
   stream: MediaStream | null;
-  muted?: boolean;
   mirrored?: boolean;
-  outputDeviceId?: string;
-}> = ({ stream, muted = false, mirrored = false, outputDeviceId }) => {
+}> = ({ stream, mirrored = false }) => {
   const ref = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
     el.srcObject = stream;
-    if (outputDeviceId && !muted) {
-      const sinkEl = el as HTMLVideoElement & { setSinkId?: (id: string) => Promise<void> };
-      if (typeof sinkEl.setSinkId === 'function') {
-        void sinkEl.setSinkId(outputDeviceId).catch(() => {});
-      }
-    }
-  }, [stream, outputDeviceId, muted]);
+  }, [stream]);
 
   return (
     <video
       ref={ref}
       autoPlay
       playsInline
-      muted={muted}
+      muted
       className={`h-full w-full object-cover ${mirrored ? '-scale-x-100' : ''}`}
     />
   );
+};
+
+/**
+ * Dedicated audio element mounted for every remote stream so remote audio plays
+ * reliably even when a participant turns off video, enters Spotlight, or moves
+ * onto another grid page.
+ */
+const AudioSurface: React.FC<{
+  stream: MediaStream;
+  outputDeviceId?: string;
+}> = ({ stream, outputDeviceId }) => {
+  const ref = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.srcObject = stream;
+    if (outputDeviceId) {
+      const sinkEl = el as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+      if (typeof sinkEl.setSinkId === 'function') {
+        void sinkEl.setSinkId(outputDeviceId).catch(() => {});
+      }
+    }
+    void el.play().catch(() => {});
+  }, [stream, outputDeviceId]);
+
+  return <audio ref={ref} autoPlay playsInline className="hidden" />;
 };
 
 export const CallRoom: React.FC<CallRoomProps> = ({
@@ -170,9 +217,7 @@ const ActiveCallSession: React.FC<{
   const [signalingState, setSignalingState] = useState<
     'connecting' | 'connected' | 'reconnecting' | 'closed'
   >('connecting');
-  const [admissionState, setAdmissionState] = useState<'admitted' | 'waiting' | 'denied'>(
-    'admitted'
-  );
+  const [admissionState, setAdmissionState] = useState<AdmissionState>('admitted');
   const [engineKind, setEngineKind] = useState<EngineRuntimeKind>('ts-worker');
   const [roomLocked, setRoomLocked] = useState(false);
   const [waitingRoomEnabled, setWaitingRoomEnabled] = useState(false);
@@ -258,17 +303,50 @@ const ActiveCallSession: React.FC<{
   const vadRef = useRef<VoiceActivityMonitor | null>(null);
   const recorderRef = useRef<LocalCallRecorder>(new LocalCallRecorder());
   const localStreamRef = useRef<MediaStream | null>(settings.stream);
+  const remoteStreamsRef = useRef<Record<string, MediaStream>>({});
   const cameraTrackRef = useRef<MediaStreamTrack | null>(
     settings.stream?.getVideoTracks()[0] ?? null
   );
+  const screenTrackRef = useRef<MediaStreamTrack | null>(null);
   const fileBuffersRef = useRef<Map<string, IncomingFileBuffer>>(new Map());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const seenMsgIdsRef = useRef<Set<string>>(new Set());
+  const seenReactionIdsRef = useRef<Set<string>>(new Set());
+  const seenStrokeIdsRef = useRef<Set<string>>(new Set());
+  const wbFallbackQueueRef = useRef<WhiteboardStroke[]>([]);
+  const wbFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const objectUrlsRef = useRef<Set<string>>(new Set());
 
   const selfPeer = useMemo(
     () => peers.find((p) => p.peerId === selfPeerId) ?? peers[0],
     [peers, selfPeerId]
   );
+
+  const trackObjectUrl = useCallback((url: string) => {
+    objectUrlsRef.current.add(url);
+  }, []);
+
+  const revokeObjectUrl = useCallback((url: string | undefined) => {
+    if (!url) return;
+    if (objectUrlsRef.current.delete(url)) {
+      URL.revokeObjectURL(url);
+    }
+  }, []);
+
+  const showBanner = useCallback((message: string, durationMs = 3500) => {
+    if (bannerTimerRef.current) {
+      clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = null;
+    }
+    setActionBanner(message);
+    if (durationMs > 0) {
+      bannerTimerRef.current = setTimeout(() => {
+        bannerTimerRef.current = null;
+        setActionBanner(null);
+      }, durationMs);
+    }
+  }, []);
 
   const sendWs = useCallback((payload: Record<string, unknown>) => {
     socketRef.current?.send(payload);
@@ -290,8 +368,59 @@ const ActiveCallSession: React.FC<{
     setMessages((prev) => [...prev, msg]);
   }, []);
 
-  const pushReaction = useCallback((senderName: string, label: string) => {
-    const id = `rx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const appendWhiteboardStrokes = useCallback((incoming: unknown[]) => {
+    const accepted: WhiteboardStroke[] = [];
+    for (const raw of incoming) {
+      if (!isValidWhiteboardStroke(raw)) continue;
+      if (raw.id) {
+        if (seenStrokeIdsRef.current.has(raw.id)) continue;
+        seenStrokeIdsRef.current.add(raw.id);
+        if (seenStrokeIdsRef.current.size > 4000) {
+          const oldest = seenStrokeIdsRef.current.values().next().value;
+          if (oldest) seenStrokeIdsRef.current.delete(oldest);
+        }
+      }
+      accepted.push({
+        id: raw.id,
+        x0: raw.x0,
+        y0: raw.y0,
+        x1: raw.x1,
+        y1: raw.y1,
+        color: raw.color,
+        width: raw.width,
+      });
+    }
+    if (accepted.length > 0) {
+      setStrokes((prev) => [...prev.slice(-(1200 - accepted.length)), ...accepted]);
+    }
+  }, []);
+
+  const flushWhiteboardFallback = useCallback(() => {
+    if (wbFallbackTimerRef.current) {
+      clearTimeout(wbFallbackTimerRef.current);
+      wbFallbackTimerRef.current = null;
+    }
+    if (wbFallbackQueueRef.current.length === 0) return;
+    const queued = wbFallbackQueueRef.current.splice(0, wbFallbackQueueRef.current.length);
+    for (let i = 0; i < queued.length; i += 40) {
+      const batch = queued.slice(i, i + 40);
+      sendWs({
+        type: 'whiteboard-fallback',
+        payload: { kind: 'stroke-batch', strokes: batch },
+      });
+    }
+  }, [sendWs]);
+
+  const pushReaction = useCallback((senderName: string, label: string, reactionId?: string) => {
+    if (reactionId) {
+      if (seenReactionIdsRef.current.has(reactionId)) return;
+      seenReactionIdsRef.current.add(reactionId);
+      if (seenReactionIdsRef.current.size > 500) {
+        const oldest = seenReactionIdsRef.current.values().next().value;
+        if (oldest) seenReactionIdsRef.current.delete(oldest);
+      }
+    }
+    const id = reactionId || `rx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setReactions((prev) => [...prev.slice(-4), { id, senderName, label }]);
     setTimeout(() => {
       setReactions((prev) => prev.filter((r) => r.id !== id));
@@ -316,7 +445,7 @@ const ActiveCallSession: React.FC<{
 
       if (frame.type === 'reaction') {
         const label = typeof frame.payload.label === 'string' ? frame.payload.label : '';
-        if (label) pushReaction(frame.senderName, label);
+        if (label) pushReaction(frame.senderName, label, frame.id);
         return;
       }
 
@@ -327,14 +456,19 @@ const ActiveCallSession: React.FC<{
       }
 
       if (frame.type === 'whiteboard-stroke') {
-        const s = frame.payload as unknown as WhiteboardStroke;
-        if (typeof s.x0 === 'number' && typeof s.x1 === 'number') {
-          setStrokes((prev) => [...prev.slice(-1200), s]);
+        appendWhiteboardStrokes([frame.payload]);
+        return;
+      }
+
+      if (frame.type === 'whiteboard-stroke-batch') {
+        if (Array.isArray(frame.payload.strokes)) {
+          appendWhiteboardStrokes(frame.payload.strokes);
         }
         return;
       }
 
       if (frame.type === 'whiteboard-clear') {
+        seenStrokeIdsRef.current.clear();
         setStrokes([]);
         return;
       }
@@ -377,8 +511,14 @@ const ActiveCallSession: React.FC<{
             ordered.push(buffer.chunks.get(i) ?? '');
           }
           const bytes = reassembleBase64Chunks(ordered);
+          if (!bytes) {
+            fileBuffersRef.current.delete(transferId);
+            showBanner(`Received corrupted file payload for ${buffer.meta.fileName}.`, 4000);
+            return;
+          }
           const blob = new Blob([bytes.buffer as ArrayBuffer], { type: buffer.meta.mimeType });
           downloadUrl = URL.createObjectURL(blob);
+          trackObjectUrl(downloadUrl);
           buffer.meta.downloadUrl = downloadUrl;
         }
 
@@ -388,7 +528,7 @@ const ActiveCallSession: React.FC<{
         );
       }
     },
-    [appendChatMessage, pushReaction]
+    [appendChatMessage, appendWhiteboardStrokes, pushReaction, showBanner, trackObjectUrl]
   );
 
   // Bootstrap Web Worker Hybrid Mesh Engine, E2EE Worker, Web Audio VAD, PeerManager, and Reconnecting Signaling Socket
@@ -418,9 +558,29 @@ const ActiveCallSession: React.FC<{
         sendWs({ type: 'signal', targetPeerId, payload });
       },
       onRemoteStream: (originPeerId, stream, relayed) => {
-        setRemoteStreams((prev) => ({ ...prev, [originPeerId]: stream }));
+        setRemoteStreams((prev) => {
+          const next = { ...prev, [originPeerId]: stream };
+          remoteStreamsRef.current = next;
+          return next;
+        });
         setRelayedOrigins((prev) => ({ ...prev, [originPeerId]: relayed }));
         vad.attachStream(originPeerId, stream, false);
+      },
+      onRemoteStreamRemoved: (originPeerId) => {
+        setRemoteStreams((prev) => {
+          if (!(originPeerId in prev)) return prev;
+          const next = { ...prev };
+          delete next[originPeerId];
+          remoteStreamsRef.current = next;
+          return next;
+        });
+        setRelayedOrigins((prev) => {
+          if (!(originPeerId in prev)) return prev;
+          const next = { ...prev };
+          delete next[originPeerId];
+          return next;
+        });
+        vad.detachPeer(originPeerId);
       },
       onPeerStatus: (peerId, status) => {
         setPeerStatuses((prev) => ({ ...prev, [peerId]: status }));
@@ -466,29 +626,40 @@ const ActiveCallSession: React.FC<{
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/ws/${encodeURIComponent(
         roomId
-      )}?peerId=${encodeURIComponent(selfPeerId)}&name=${encodeURIComponent(cleanName)}`;
+      )}?peerId=${encodeURIComponent(selfPeerId)}&name=${encodeURIComponent(
+        cleanName
+      )}&audio=${settings.audioEnabled ? '1' : '0'}&video=${settings.videoEnabled ? '1' : '0'}`;
 
       const reconnectingSocket = new ReconnectingSignalingSocket(wsUrl, {
         onStatusChange: (status) => {
           if (!disposed) setSignalingState(status);
         },
+        onTerminalClose: (code) => {
+          if (disposed) return;
+          if (code === 4004) setAdmissionState('locked');
+          else if (code === 4008) setAdmissionState('full');
+          else if (code === 4009) setAdmissionState('conflict');
+          else if (code === 4001) setAdmissionState('replaced');
+          else if (code === 4003) setAdmissionState('denied');
+        },
         onOpen: (isReconnect) => {
           if (isReconnect) {
             manager.restartAllIce();
-            setActionBanner('Connection restored. ICE renegotiated across active mesh peers.');
-            setTimeout(() => setActionBanner(null), 3500);
+            showBanner('Connection restored. ICE renegotiated across active mesh peers.', 3500);
           }
         },
         onMessage: (raw) => {
           let msg: {
             type?: string;
             status?: 'waiting' | 'denied';
+            reason?: 'locked' | 'full' | 'conflict' | 'replaced' | 'denied';
             roomLocked?: boolean;
             locked?: boolean;
             waitingRoomEnabled?: boolean;
             enabled?: boolean;
             e2eeEpoch?: number;
             hostToken?: string;
+            sessionToken?: string;
             peers?: PeerMetrics[];
             waitingPeers?: PeerMetrics[];
             peer?: PeerMetrics;
@@ -496,7 +667,7 @@ const ActiveCallSession: React.FC<{
             fromPeerId?: string;
             payload?: Record<string, unknown>;
             message?: ChatMessage;
-            reaction?: { senderName: string; label: string };
+            reaction?: { id?: string; senderId?: string; senderName: string; label: string };
           };
           try {
             msg = JSON.parse(raw);
@@ -506,12 +677,30 @@ const ActiveCallSession: React.FC<{
 
           switch (msg.type) {
             case 'waiting-room-status': {
+              if (typeof msg.sessionToken === 'string') {
+                reconnectingSocket.setSessionToken(msg.sessionToken);
+              }
               if (msg.status === 'waiting') setAdmissionState('waiting');
               if (msg.status === 'denied') setAdmissionState('denied');
               break;
             }
+            case 'room-rejected': {
+              if (
+                msg.reason === 'locked' ||
+                msg.reason === 'full' ||
+                msg.reason === 'conflict' ||
+                msg.reason === 'replaced' ||
+                msg.reason === 'denied'
+              ) {
+                setAdmissionState(msg.reason);
+              }
+              break;
+            }
             case 'room-state': {
               setAdmissionState('admitted');
+              if (typeof msg.sessionToken === 'string') {
+                reconnectingSocket.setSessionToken(msg.sessionToken);
+              }
               if (typeof msg.roomLocked === 'boolean') setRoomLocked(msg.roomLocked);
               if (typeof msg.waitingRoomEnabled === 'boolean') {
                 setWaitingRoomEnabled(msg.waitingRoomEnabled);
@@ -529,8 +718,7 @@ const ActiveCallSession: React.FC<{
             case 'host-promoted': {
               if (typeof msg.hostToken === 'string') hostTokenRef.current = msg.hostToken;
               if (Array.isArray(msg.waitingPeers)) setWaitingPeers(msg.waitingPeers);
-              setActionBanner('You are now the room host.');
-              setTimeout(() => setActionBanner(null), 3500);
+              showBanner('You are now the room host.', 3500);
               break;
             }
             case 'waiting-peer-joined': {
@@ -570,14 +758,26 @@ const ActiveCallSession: React.FC<{
                 manager.rotateE2eeEpoch(msg.e2eeEpoch);
               }
               if (msg.peerId) {
-                setPeers((prev) => prev.filter((p) => p.peerId !== msg.peerId));
-                setRemoteStreams((prev) => {
+                const departedId = msg.peerId;
+                setPeers((prev) => prev.filter((p) => p.peerId !== departedId));
+                setPeerStatuses((prev) => {
                   const next = { ...prev };
-                  delete next[msg.peerId!];
+                  delete next[departedId];
                   return next;
                 });
-                vad.detachPeer(msg.peerId);
-                manager.removePeer(msg.peerId);
+                setRemoteStreams((prev) => {
+                  const next = { ...prev };
+                  delete next[departedId];
+                  remoteStreamsRef.current = next;
+                  return next;
+                });
+                setRelayedOrigins((prev) => {
+                  const next = { ...prev };
+                  delete next[departedId];
+                  return next;
+                });
+                vad.detachPeer(departedId);
+                manager.removePeer(departedId);
               }
               break;
             }
@@ -600,8 +800,8 @@ const ActiveCallSession: React.FC<{
               localStreamRef.current?.getAudioTracks().forEach((t) => {
                 t.enabled = false;
               });
-              setActionBanner('The room host muted your microphone.');
-              setTimeout(() => setActionBanner(null), 4000);
+              syncLocalPeerState({ audioEnabled: false });
+              showBanner('The room host muted your microphone.', 4000);
               break;
             }
             case 'chat-fallback': {
@@ -609,24 +809,28 @@ const ActiveCallSession: React.FC<{
               break;
             }
             case 'reaction-fallback': {
-              const rx = msg.reaction as { senderId?: string; senderName: string; label: string } | undefined;
+              const rx = msg.reaction;
               if (rx && rx.senderId !== selfPeerId) {
-                pushReaction(rx.senderName, rx.label);
+                pushReaction(rx.senderName, rx.label, rx.id);
               }
               break;
             }
             case 'whiteboard-fallback': {
               if (msg.payload?.kind === 'clear') {
+                seenStrokeIdsRef.current.clear();
                 setStrokes([]);
               } else if (msg.payload?.kind === 'stroke' && msg.payload.stroke) {
-                const s = msg.payload.stroke as WhiteboardStroke;
-                setStrokes((prev) => [...prev.slice(-1200), s]);
+                appendWhiteboardStrokes([msg.payload.stroke]);
+              } else if (
+                msg.payload?.kind === 'stroke-batch' &&
+                Array.isArray(msg.payload.strokes)
+              ) {
+                appendWhiteboardStrokes(msg.payload.strokes);
               }
               break;
             }
             case 'rate-limited': {
-              setActionBanner('Sending messages too quickly. Pausing briefly for rate limit.');
-              setTimeout(() => setActionBanner(null), 3000);
+              showBanner('Sending messages too quickly. Pausing briefly for rate limit.', 3000);
               break;
             }
             default:
@@ -643,13 +847,49 @@ const ActiveCallSession: React.FC<{
 
     return () => {
       disposed = true;
+      if (bannerTimerRef.current) {
+        clearTimeout(bannerTimerRef.current);
+        bannerTimerRef.current = null;
+      }
+      if (wbFallbackTimerRef.current) {
+        clearTimeout(wbFallbackTimerRef.current);
+        wbFallbackTimerRef.current = null;
+      }
+      recorderRef.current.destroy();
       socketRef.current?.close();
       engineRef.current.destroy();
       vad.destroy();
       manager.destroy();
+      if (screenTrackRef.current) {
+        screenTrackRef.current.onended = null;
+        screenTrackRef.current.stop();
+        screenTrackRef.current = null;
+      }
+      if (cameraTrackRef.current) {
+        cameraTrackRef.current.stop();
+        cameraTrackRef.current = null;
+      }
       localStreamRef.current?.getTracks().forEach((t) => t.stop());
+      for (const url of objectUrlsRef.current) {
+        URL.revokeObjectURL(url);
+      }
+      objectUrlsRef.current.clear();
     };
-  }, [appendChatMessage, cleanName, fragmentKey, handleIncomingDataFrame, pushReaction, roomId, selfPeerId, sendWs]);
+  }, [
+    appendChatMessage,
+    appendWhiteboardStrokes,
+    cleanName,
+    fragmentKey,
+    handleIncomingDataFrame,
+    pushReaction,
+    roomId,
+    selfPeerId,
+    sendWs,
+    settings.audioEnabled,
+    settings.videoEnabled,
+    showBanner,
+    syncLocalPeerState,
+  ]);
 
   // Offload Hybrid Mesh + Super-Node Relay Table computation to dedicated Web Worker whenever peers change
   useEffect(() => {
@@ -684,18 +924,122 @@ const ActiveCallSession: React.FC<{
     });
   };
 
-  const handleToggleAudio = () => {
+  const stopScreenShare = useCallback(() => {
+    const activeScreenTrack = screenTrackRef.current;
+    if (activeScreenTrack) {
+      activeScreenTrack.onended = null;
+      activeScreenTrack.stop();
+      screenTrackRef.current = null;
+    }
+
+    const audioTracks =
+      localStreamRef.current?.getAudioTracks().filter((t) => t.readyState === 'live') ?? [];
+    const camTrack =
+      cameraTrackRef.current && cameraTrackRef.current.readyState === 'live'
+        ? cameraTrackRef.current
+        : null;
+
+    const restoredTracks: MediaStreamTrack[] = [...audioTracks, ...(camTrack ? [camTrack] : [])];
+    const nextStream = restoredTracks.length > 0 ? new MediaStream(restoredTracks) : null;
+    localStreamRef.current = nextStream;
+    setLocalStream(nextStream);
+    peerManagerRef.current?.setLocalStream(nextStream);
+
+    const restoredVideoEnabled = Boolean(camTrack && camTrack.enabled);
+    setScreenSharing(false);
+    setVideoEnabled(restoredVideoEnabled);
+    syncLocalPeerState({ screenSharing: false, videoEnabled: restoredVideoEnabled });
+  }, [syncLocalPeerState]);
+
+  const handleToggleAudio = async () => {
     const next = !audioEnabled;
+    const existingAudioTracks =
+      localStreamRef.current?.getAudioTracks().filter((t) => t.readyState === 'live') ?? [];
+
+    if (next && existingAudioTracks.length === 0) {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        showBanner('Microphone capture is unavailable in this browser.', 3500);
+        return;
+      }
+      try {
+        const audioStream = await navigator.mediaDevices.getUserMedia({
+          audio: settings.audioDeviceId ? { deviceId: { exact: settings.audioDeviceId } } : true,
+          video: false,
+        });
+        const newAudioTrack = audioStream.getAudioTracks()[0];
+        if (!newAudioTrack) return;
+        const existingVideoTracks =
+          localStreamRef.current?.getVideoTracks().filter((t) => t.readyState === 'live') ?? [];
+        const combined = new MediaStream([newAudioTrack, ...existingVideoTracks]);
+        localStreamRef.current = combined;
+        setLocalStream(combined);
+        setMediaNotice(null);
+        peerManagerRef.current?.setLocalStream(combined);
+        vadRef.current?.attachStream(selfPeerId, combined, true);
+        setAudioEnabled(true);
+        syncLocalPeerState({ audioEnabled: true });
+      } catch {
+        showBanner('No microphone available or permission denied.', 3500);
+      }
+      return;
+    }
+
     setAudioEnabled(next);
-    localStreamRef.current?.getAudioTracks().forEach((t) => {
+    existingAudioTracks.forEach((t) => {
       t.enabled = next;
     });
     syncLocalPeerState({ audioEnabled: next });
   };
 
-  const handleToggleVideo = () => {
+  const handleToggleVideo = async () => {
     const next = !videoEnabled;
-    localStreamRef.current?.getVideoTracks().forEach((t) => {
+    if (screenSharing) {
+      localStreamRef.current?.getVideoTracks().forEach((t) => {
+        t.enabled = next;
+      });
+      setVideoEnabled(next);
+      syncLocalPeerState({ videoEnabled: next });
+      return;
+    }
+
+    const existingVideoTracks =
+      localStreamRef.current?.getVideoTracks().filter((t) => t.readyState === 'live') ?? [];
+
+    if (next && existingVideoTracks.length === 0) {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        showBanner('Camera capture is unavailable in this browser.', 3500);
+        return;
+      }
+      try {
+        const videoStream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: settings.videoDeviceId
+            ? {
+                deviceId: { exact: settings.videoDeviceId },
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
+              }
+            : { width: { ideal: 1280 }, height: { ideal: 720 } },
+        });
+        const newVideoTrack = videoStream.getVideoTracks()[0];
+        if (!newVideoTrack) return;
+        cameraTrackRef.current = newVideoTrack;
+        const existingAudioTracks =
+          localStreamRef.current?.getAudioTracks().filter((t) => t.readyState === 'live') ?? [];
+        const combined = new MediaStream([...existingAudioTracks, newVideoTrack]);
+        localStreamRef.current = combined;
+        setLocalStream(combined);
+        setMediaNotice(null);
+        peerManagerRef.current?.setLocalStream(combined);
+        setVideoEnabled(true);
+        syncLocalPeerState({ videoEnabled: true });
+      } catch {
+        showBanner('No camera available or permission denied.', 3500);
+      }
+      return;
+    }
+
+    existingVideoTracks.forEach((t) => {
       t.enabled = next;
     });
     setVideoEnabled(next);
@@ -704,23 +1048,12 @@ const ActiveCallSession: React.FC<{
 
   const handleToggleScreenShare = async () => {
     if (screenSharing) {
-      setScreenSharing(false);
-      if (cameraTrackRef.current && localStreamRef.current) {
-        const stream = new MediaStream([
-          ...localStreamRef.current.getAudioTracks(),
-          cameraTrackRef.current,
-        ]);
-        localStreamRef.current = stream;
-        setLocalStream(stream);
-        peerManagerRef.current?.setLocalStream(stream);
-      }
-      syncLocalPeerState({ screenSharing: false });
+      stopScreenShare();
       return;
     }
 
     if (!navigator.mediaDevices?.getDisplayMedia) {
-      setActionBanner('Screen sharing is not supported in this browser environment.');
-      setTimeout(() => setActionBanner(null), 4000);
+      showBanner('Screen sharing is not supported in this browser environment.', 4000);
       return;
     }
 
@@ -729,8 +1062,9 @@ const ActiveCallSession: React.FC<{
       const screenTrack = displayStream.getVideoTracks()[0];
       if (!screenTrack) return;
 
+      screenTrackRef.current = screenTrack;
       const combined = new MediaStream([
-        ...(localStreamRef.current?.getAudioTracks() ?? []),
+        ...(localStreamRef.current?.getAudioTracks().filter((t) => t.readyState === 'live') ?? []),
         screenTrack,
       ]);
       localStreamRef.current = combined;
@@ -741,12 +1075,10 @@ const ActiveCallSession: React.FC<{
       syncLocalPeerState({ screenSharing: true, videoEnabled: true });
 
       screenTrack.onended = () => {
-        setScreenSharing(false);
-        syncLocalPeerState({ screenSharing: false });
+        stopScreenShare();
       };
     } catch {
-      setActionBanner('Screen sharing permission was dismissed.');
-      setTimeout(() => setActionBanner(null), 3500);
+      showBanner('Screen sharing permission was dismissed.', 3500);
     }
   };
 
@@ -755,18 +1087,26 @@ const ActiveCallSession: React.FC<{
       const result = await recorderRef.current.stop(roomId);
       setIsRecording(false);
       if (result) {
+        revokeObjectUrl(lastRecording?.blobUrl);
+        trackObjectUrl(result.blobUrl);
         setLastRecording(result);
-        setActionBanner(`Local recording saved (${formatBytes(result.sizeBytes)}). Click Download to keep it.`);
+        showBanner(
+          `Local recording saved (${formatBytes(result.sizeBytes)}). Click Download to keep it.`,
+          0
+        );
       }
       return;
     }
-    const started = recorderRef.current.start(localStreamRef.current);
+    const started = recorderRef.current.start(
+      localStreamRef.current,
+      Object.values(remoteStreamsRef.current)
+    );
     if (started) {
+      revokeObjectUrl(lastRecording?.blobUrl);
       setLastRecording(null);
       setIsRecording(true);
     } else {
-      setActionBanner('Local MediaRecorder is unavailable in this browser.');
-      setTimeout(() => setActionBanner(null), 3500);
+      showBanner('Local MediaRecorder is unavailable in this browser.', 3500);
     }
   };
 
@@ -778,32 +1118,56 @@ const ActiveCallSession: React.FC<{
 
   const handleSendReaction = (label: string) => {
     setShowReactionPicker(false);
-    pushReaction(cleanName, label);
+    const id = `rx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    pushReaction(cleanName, label, id);
     peerManagerRef.current?.broadcastDataFrame({
       type: 'reaction',
-      id: `rx_${Date.now()}`,
+      id,
       senderId: selfPeerId,
       senderName: cleanName,
       timestamp: Date.now(),
       payload: { label },
     });
-    sendWs({ type: 'reaction-fallback', payload: { label } });
+    sendWs({ type: 'reaction-fallback', payload: { id, label } });
   };
 
   const handleLocalWhiteboardStroke = (stroke: WhiteboardStroke) => {
-    setStrokes((prev) => [...prev.slice(-1200), stroke]);
+    const stampedStroke: WhiteboardStroke = {
+      ...stroke,
+      id: stroke.id || `wb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    };
+    if (stampedStroke.id) {
+      seenStrokeIdsRef.current.add(stampedStroke.id);
+    }
+    setStrokes((prev) => [...prev.slice(-1199), stampedStroke]);
+
     peerManagerRef.current?.broadcastDataFrame({
       type: 'whiteboard-stroke',
-      id: `wb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      id: stampedStroke.id!,
       senderId: selfPeerId,
       senderName: cleanName,
       timestamp: Date.now(),
-      payload: stroke as unknown as Record<string, unknown>,
+      payload: stampedStroke as unknown as Record<string, unknown>,
     });
-    sendWs({ type: 'whiteboard-fallback', payload: { kind: 'stroke', stroke } });
+
+    // Batch WebSocket fallback strokes so continuous drawing never triggers signaling rate limits
+    wbFallbackQueueRef.current.push(stampedStroke);
+    if (wbFallbackQueueRef.current.length >= 30) {
+      flushWhiteboardFallback();
+    } else if (!wbFallbackTimerRef.current) {
+      wbFallbackTimerRef.current = setTimeout(() => {
+        flushWhiteboardFallback();
+      }, 120);
+    }
   };
 
   const handleClearWhiteboard = () => {
+    if (wbFallbackTimerRef.current) {
+      clearTimeout(wbFallbackTimerRef.current);
+      wbFallbackTimerRef.current = null;
+    }
+    wbFallbackQueueRef.current = [];
+    seenStrokeIdsRef.current.clear();
     setStrokes([]);
     peerManagerRef.current?.broadcastDataFrame({
       type: 'whiteboard-clear',
@@ -866,8 +1230,7 @@ const ActiveCallSession: React.FC<{
     if (!file) return;
 
     if (file.size > MAX_SHARED_FILE_BYTES) {
-      setActionBanner('P2P browser file transfer is capped at 5 MB per file.');
-      setTimeout(() => setActionBanner(null), 4000);
+      showBanner('P2P browser file transfer is capped at 5 MB per file.', 4000);
       return;
     }
 
@@ -878,6 +1241,7 @@ const ActiveCallSession: React.FC<{
     const sentAt = Date.now();
 
     const localUrl = URL.createObjectURL(file);
+    trackObjectUrl(localUrl);
     const item: SharedFileItem = {
       transferId,
       senderId: selfPeerId,
@@ -893,7 +1257,10 @@ const ActiveCallSession: React.FC<{
     };
     setSharedFiles((prev) => [item, ...prev]);
 
-    peerManagerRef.current?.broadcastDataFrame({
+    const manager = peerManagerRef.current;
+    if (!manager) return;
+
+    await manager.broadcastDataFrameWithBackpressure({
       type: 'file-meta',
       id: `${transferId}_meta`,
       senderId: selfPeerId,
@@ -908,32 +1275,53 @@ const ActiveCallSession: React.FC<{
       },
     });
 
-    chunks.forEach((dataBase64, index) => {
-      peerManagerRef.current?.broadcastDataFrame({
+    for (let index = 0; index < chunks.length; index++) {
+      await manager.broadcastDataFrameWithBackpressure({
         type: 'file-chunk',
         id: `${transferId}_${index}`,
         senderId: selfPeerId,
         senderName: cleanName,
         timestamp: sentAt,
-        payload: { transferId, index, dataBase64 },
+        payload: { transferId, index, dataBase64: chunks[index] },
       });
-    });
+    }
   };
 
-  // Waiting Room / Denied state screen
-  if (admissionState === 'waiting' || admissionState === 'denied') {
+  // Waiting Room / Denied / Locked / Full / Replaced terminal status screens
+  if (admissionState !== 'admitted') {
+    const statusCopy: Record<Exclude<AdmissionState, 'admitted'>, { title: string; body: string }> = {
+      waiting: {
+        title: 'Waiting for host approval',
+        body: `The host of room ${roomId} has enabled the waiting room. You will join automatically once admitted.`,
+      },
+      denied: {
+        title: 'Entry declined',
+        body: `The host declined your request to join room ${roomId}.`,
+      },
+      locked: {
+        title: 'Room is locked',
+        body: `Room ${roomId} has been locked by the host and is not accepting new participants.`,
+      },
+      full: {
+        title: 'Room is at capacity',
+        body: `Room ${roomId} has reached the maximum of 50 simultaneous participants.`,
+      },
+      conflict: {
+        title: 'Session conflict',
+        body: `This participant ID is already active in room ${roomId}. Return home to start a fresh session.`,
+      },
+      replaced: {
+        title: 'Session moved to another tab',
+        body: `Your connection to room ${roomId} was replaced by a newer session.`,
+      },
+    };
+    const copy = statusCopy[admissionState];
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-[#0B0F17] px-6 text-center text-slate-100">
         <div className="w-full max-w-md rounded-xl border border-[#243044] bg-[#0F1521] p-8">
           <ShieldCheck className="mx-auto h-10 w-10 text-[#3B82F6]" aria-hidden="true" />
-          <h1 className="mt-4 font-display text-xl font-bold text-white">
-            {admissionState === 'waiting' ? 'Waiting for host approval' : 'Entry declined'}
-          </h1>
-          <p className="mt-2 text-sm leading-relaxed text-slate-400">
-            {admissionState === 'waiting'
-              ? `The host of room ${roomId} has enabled the waiting room. You will join automatically once admitted.`
-              : `The host declined your request to join room ${roomId}.`}
-          </p>
+          <h1 className="mt-4 font-display text-xl font-bold text-white">{copy.title}</h1>
+          <p className="mt-2 text-sm leading-relaxed text-slate-400">{copy.body}</p>
           <button
             type="button"
             onClick={onLeave}
@@ -997,7 +1385,11 @@ const ActiveCallSession: React.FC<{
           <div className="hidden items-center gap-2 text-xs text-slate-300 lg:flex whitespace-nowrap">
             <span
               className={`h-2 w-2 rounded-full ${
-                signalingState === 'connected' ? 'bg-emerald-500' : 'bg-amber-400'
+                signalingState === 'connected'
+                  ? 'bg-emerald-500'
+                  : signalingState === 'closed'
+                    ? 'bg-red-500'
+                    : 'bg-amber-400'
               }`}
               aria-hidden="true"
             />
@@ -1006,7 +1398,9 @@ const ActiveCallSession: React.FC<{
                 ? 'Signaling connected'
                 : signalingState === 'reconnecting'
                   ? 'Reconnecting'
-                  : 'Connecting'}
+                  : signalingState === 'closed'
+                    ? 'Disconnected'
+                    : 'Connecting'}
             </span>
             <span aria-hidden="true" className="text-slate-600">·</span>
             <span className="font-mono text-slate-400">
@@ -1074,6 +1468,11 @@ const ActiveCallSession: React.FC<{
             <button
               type="button"
               onClick={() => {
+                if (bannerTimerRef.current) {
+                  clearTimeout(bannerTimerRef.current);
+                  bannerTimerRef.current = null;
+                }
+                revokeObjectUrl(lastRecording?.blobUrl);
                 setActionBanner(null);
                 setMediaNotice(null);
                 setLastRecording(null);
@@ -1107,6 +1506,15 @@ const ActiveCallSession: React.FC<{
             </div>
           )}
 
+          {/* Unconditional remote audio playback independent of video tiles, Spotlight, or pagination */}
+          {Object.entries(remoteStreams).map(([peerId, stream]) => (
+            <AudioSurface
+              key={`audio-${peerId}`}
+              stream={stream}
+              outputDeviceId={settings.outputDeviceId}
+            />
+          ))}
+
           <div className={`grid min-h-0 flex-1 gap-4 ${gridClass}`}>
             {visiblePeers.map((peer) => {
               const isLocal = peer.peerId === selfPeerId;
@@ -1132,9 +1540,7 @@ const ActiveCallSession: React.FC<{
                   {hasActiveVideo ? (
                     <VideoSurface
                       stream={stream}
-                      muted={isLocal}
                       mirrored={isLocal && !screenSharing}
-                      outputDeviceId={settings.outputDeviceId}
                     />
                   ) : (
                     <div className="flex flex-col items-center justify-center p-6 text-center">

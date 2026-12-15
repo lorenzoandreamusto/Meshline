@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Trash2, Download } from 'lucide-react';
 
 export interface WhiteboardStroke {
+  id?: string;
   x0: number;
   y0: number;
   x1: number;
@@ -31,6 +32,7 @@ export const WhiteboardPanel: React.FC<WhiteboardPanelProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawingRef = useRef(false);
   const lastPointRef = useRef<{ x: number; y: number } | null>(null);
+  const strokeSeqRef = useRef(0);
   const [color, setColor] = useState(INK_COLORS[0].value);
 
   useEffect(() => {
@@ -92,7 +94,9 @@ export const WhiteboardPanel: React.FC<WhiteboardPanelProps> = ({
     const dy = next.y - prev.y;
     if (dx * dx + dy * dy < 0.00004) return;
 
+    strokeSeqRef.current += 1;
     onLocalStroke({
+      id: `wb_${Date.now()}_${strokeSeqRef.current}_${Math.random().toString(36).slice(2, 6)}`,
       x0: prev.x,
       y0: prev.y,
       x1: next.x,

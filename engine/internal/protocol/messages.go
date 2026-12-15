@@ -44,9 +44,10 @@ var allowedFrameTypes = map[string]bool{
 	"active-speaker":    true,
 	"topology-sync":     true,
 	"stream-manifest":   true,
-	"whiteboard-stroke": true,
-	"whiteboard-clear":  true,
-	"e2ee-epoch":        true,
+	"whiteboard-stroke":       true,
+	"whiteboard-stroke-batch": true,
+	"whiteboard-clear":        true,
+	"e2ee-epoch":              true,
 }
 
 func DecodeFrame(raw []byte) (*DataChannelFrame, error) {

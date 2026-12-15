@@ -3,16 +3,34 @@ import type { MeshEdge, MeshPlan, NodeAssignment, PeerMetrics } from './types';
 export const FULL_MESH_THRESHOLD = 6;
 export const MAX_SUPER_NODES = 6;
 export const MAX_LEAVES_PER_SUPER_NODE = 4;
+const SUPER_NODE_HYSTERESIS_BONUS = 5.0;
+
+function compareAscii(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
 
 /**
  * Deterministic capability score (0..100) mirroring engine/internal/topology/hybrid_mesh.go.
- * Higher uplink bandwidth, lower RTT, and lower packet loss earn Super-Node eligibility.
+ * Safely defaults missing/non-finite telemetry fields so real signaling peers never produce NaN.
  */
 export function scorePeer(peer: PeerMetrics): number {
-  const uplinkNorm = Math.min(Math.max(peer.uplinkKbps, 250) / 10000, 1);
-  const rttClamped = Math.max(10, Math.min(Math.max(peer.rttMs, 10), 300));
+  const safeUplink =
+    typeof peer.uplinkKbps === 'number' && Number.isFinite(peer.uplinkKbps)
+      ? peer.uplinkKbps
+      : 4500;
+  const safeRtt =
+    typeof peer.rttMs === 'number' && Number.isFinite(peer.rttMs) ? peer.rttMs : 30;
+  const safeLoss =
+    typeof peer.packetLoss === 'number' && Number.isFinite(peer.packetLoss)
+      ? peer.packetLoss
+      : 0;
+
+  const uplinkNorm = Math.min(Math.max(safeUplink, 250) / 10000, 1);
+  const rttClamped = Math.max(10, Math.min(Math.max(safeRtt, 10), 300));
   const rttNorm = 1 - (rttClamped - 10) / 290;
-  const lossPenalty = Math.min(Math.max(peer.packetLoss, 0), 0.25) * 2.4;
+  const lossPenalty = Math.min(Math.max(safeLoss, 0), 0.25) * 2.4;
 
   let score = uplinkNorm * 0.55 + rttNorm * 0.35 + 0.1 - lossPenalty;
   if (peer.isHost) {
@@ -24,9 +42,13 @@ export function scorePeer(peer: PeerMetrics): number {
 
 /**
  * Computes the deterministic Hybrid Mesh topology plan from the room's peer metrics.
- * Produces identical output to Go's topology.ComputePlan().
+ * Uses ASCII code-unit tie-breaking to stay 1:1 identical with Go's topology.ComputePlan().
+ * Optional `previousSuperNodeIds` adds mild hysteresis (+5 pts) to avoid flapping on tiny RTT jitter.
  */
-export function computeHybridMeshPlan(peers: PeerMetrics[]): MeshPlan {
+export function computeHybridMeshPlan(
+  peers: PeerMetrics[],
+  previousSuperNodeIds?: ReadonlySet<string>
+): MeshPlan {
   const n = peers.length;
   const fullMeshBaseline = n > 1 ? (n * (n - 1)) / 2 : 0;
 
@@ -44,10 +66,18 @@ export function computeHybridMeshPlan(peers: PeerMetrics[]): MeshPlan {
   }
 
   const ranked = peers
-    .map((peer) => ({ peer, score: scorePeer(peer) }))
+    .map((peer) => {
+      const score = scorePeer(peer);
+      const electionScore =
+        previousSuperNodeIds && previousSuperNodeIds.has(peer.peerId)
+          ? Math.min(100, score + SUPER_NODE_HYSTERESIS_BONUS)
+          : score;
+      return { peer, score, electionScore };
+    })
     .sort((a, b) => {
+      if (a.electionScore !== b.electionScore) return b.electionScore - a.electionScore;
       if (a.score !== b.score) return b.score - a.score;
-      return a.peer.peerId.localeCompare(b.peer.peerId);
+      return compareAscii(a.peer.peerId, b.peer.peerId);
     });
 
   if (n <= FULL_MESH_THRESHOLD) {
@@ -168,7 +198,7 @@ export function getDirectNeighborsForPeer(plan: MeshPlan, selfPeerId: string): s
       neighbors.add(edge.from);
     }
   }
-  return Array.from(neighbors).sort();
+  return Array.from(neighbors).sort(compareAscii);
 }
 
 /**

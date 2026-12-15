@@ -61,3 +61,27 @@ test('tampering with unencrypted codec header bytes breaks AES-GCM AAD verificat
   const decrypted = await decryptMediaFrame(encrypted, () => key);
   assert.equal(decrypted, null);
 });
+
+test('per-sender HKDF key isolation prevents cross-sender key reuse and supports async keyLookup', async () => {
+  const secret = generateFragmentKey();
+  const roomId = 'room-senders';
+  const keyPeerA = await deriveEpochCryptoKey(secret, roomId, 1, 'peer-A');
+  const keyPeerB = await deriveEpochCryptoKey(secret, roomId, 1, 'peer-B');
+
+  const frame = new Uint8Array(48).fill(0x5a);
+  const encryptedByA = await encryptMediaFrame(frame, keyPeerA, 1, 3, 1, 0x12345678);
+
+  const wrongSender = await decryptMediaFrame(encryptedByA, async () => keyPeerB);
+  assert.equal(wrongSender, null);
+
+  const rightSender = await decryptMediaFrame(encryptedByA, async () => keyPeerA);
+  assert.deepEqual(rightSender, frame);
+});
+
+test('getUnencryptedHeaderLength preserves H.264 Annex-B 4-byte start code + NAL header', () => {
+  const annexBFrame = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x99, 0xaa]);
+  assert.equal(getUnencryptedHeaderLength('video', true, annexBFrame), 5);
+  const shortStartCode = new Uint8Array([0x00, 0x00, 0x01, 0x41, 0x11, 0x22]);
+  assert.equal(getUnencryptedHeaderLength('video', false, shortStartCode), 4);
+});
+

@@ -45,6 +45,16 @@ export const PreCallLobby: React.FC<PreCallLobbyProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const joinedRef = useRef(false);
+  const audioEnabledRef = useRef(audioEnabled);
+  const videoEnabledRef = useRef(videoEnabled);
+
+  useEffect(() => {
+    audioEnabledRef.current = audioEnabled;
+  }, [audioEnabled]);
+
+  useEffect(() => {
+    videoEnabledRef.current = videoEnabled;
+  }, [videoEnabled]);
 
   useEffect(() => {
     let active = true;
@@ -55,38 +65,80 @@ export const PreCallLobby: React.FC<PreCallLobbyProps> = ({
       },
     });
 
-    async function setupPreview() {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        setVideoEnabled(false);
-        setDeviceNotice('Camera and microphone capture are unavailable in this browser.');
+    async function applyAcquiredStream(stream: MediaStream, notice: string | null) {
+      if (!active) {
+        stream.getTracks().forEach((t) => t.stop());
         return;
       }
+      // Preserve the user's current mute / camera-off toggles across device switches
+      stream.getAudioTracks().forEach((t) => {
+        t.enabled = audioEnabledRef.current;
+      });
+      stream.getVideoTracks().forEach((t) => {
+        t.enabled = videoEnabledRef.current;
+      });
+
+      streamRef.current?.getTracks().forEach((t) => t.stop());
+      streamRef.current = stream;
+      setPreviewStream(stream);
+      setDeviceNotice(notice);
+      vad.attachStream('preview-local', stream, true);
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: audioDeviceId ? { deviceId: { exact: audioDeviceId } } : true,
-          video: videoDeviceId
-            ? { deviceId: { exact: videoDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-            : { width: { ideal: 1280 }, height: { ideal: 720 } },
-        });
-        if (!active) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        streamRef.current?.getTracks().forEach((t) => t.stop());
-        streamRef.current = stream;
-        setPreviewStream(stream);
-        setDeviceNotice(null);
-        vad.attachStream('preview-local', stream, true);
-
         const devices = await navigator.mediaDevices.enumerateDevices();
         if (!active) return;
         setAudioInputs(devices.filter((d) => d.kind === 'audioinput'));
         setVideoInputs(devices.filter((d) => d.kind === 'videoinput'));
         setAudioOutputs(devices.filter((d) => d.kind === 'audiooutput'));
       } catch {
+        // Device enumeration optional
+      }
+    }
+
+    async function setupPreview() {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setVideoEnabled(false);
+        setAudioEnabled(false);
+        setDeviceNotice('Camera and microphone capture are unavailable in this browser.');
+        return;
+      }
+
+      const audioConstraint: MediaTrackConstraints | boolean = audioDeviceId
+        ? { deviceId: { exact: audioDeviceId } }
+        : true;
+      const videoConstraint: MediaTrackConstraints = videoDeviceId
+        ? { deviceId: { exact: videoDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+        : { width: { ideal: 1280 }, height: { ideal: 720 } };
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: audioConstraint,
+          video: videoConstraint,
+        });
+        await applyAcquiredStream(stream, null);
+        return;
+      } catch {
+        // Fallback to audio-only when no camera is attached or camera permission is denied
+      }
+
+      try {
+        const audioOnlyStream = await navigator.mediaDevices.getUserMedia({
+          audio: audioConstraint,
+          video: false,
+        });
+        if (!active) {
+          audioOnlyStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        setVideoEnabled(false);
+        await applyAcquiredStream(
+          audioOnlyStream,
+          'No camera detected. Joined with microphone active in audio-only mode.'
+        );
+      } catch {
         if (!active) return;
         setVideoEnabled(false);
+        setAudioEnabled(false);
         setDeviceNotice(
           'No camera or microphone detected. You can still join in avatar mode with chat, whiteboard, and P2P files.'
         );
@@ -104,11 +156,14 @@ export const PreCallLobby: React.FC<PreCallLobbyProps> = ({
     };
   }, [audioDeviceId, videoDeviceId]);
 
+  const hasLiveVideo =
+    videoEnabled && Boolean(previewStream?.getVideoTracks().some((t) => t.readyState === 'live'));
+
   useEffect(() => {
-    if (videoRef.current) {
+    if (videoRef.current && hasLiveVideo) {
       videoRef.current.srcObject = previewStream;
     }
-  }, [previewStream]);
+  }, [previewStream, hasLiveVideo]);
 
   useEffect(() => {
     if (!streamRef.current) return;
@@ -131,7 +186,7 @@ export const PreCallLobby: React.FC<PreCallLobbyProps> = ({
     joinedRef.current = true;
     onJoinCall({
       displayName: cleaned,
-      audioEnabled,
+      audioEnabled: audioEnabled && Boolean(streamRef.current?.getAudioTracks().length),
       videoEnabled: videoEnabled && Boolean(streamRef.current?.getVideoTracks().length),
       audioDeviceId,
       videoDeviceId,
@@ -139,9 +194,6 @@ export const PreCallLobby: React.FC<PreCallLobbyProps> = ({
       stream: streamRef.current,
     });
   };
-
-  const hasLiveVideo =
-    videoEnabled && Boolean(previewStream?.getVideoTracks().some((t) => t.readyState === 'live'));
 
   return (
     <div className="flex min-h-screen flex-col bg-[#0B0F17] text-slate-100">
